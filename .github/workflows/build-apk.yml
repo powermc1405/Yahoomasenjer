@@ -1,0 +1,92 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Locate and extract project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f settings.gradle.kts ]; then
+            PROJECT_DIR="."
+          else
+            ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' | head -n 1)"
+            if [ -z "$ZIP_FILE" ]; then
+              echo "No project ZIP or settings.gradle.kts found in repository root." >&2
+              exit 1
+            fi
+            mkdir -p _project
+            unzip -q "$ZIP_FILE" -d _project
+            SETTINGS_FILE="$(find _project -type f -name settings.gradle.kts | head -n 1)"
+            if [ -z "$SETTINGS_FILE" ]; then
+              echo "settings.gradle.kts was not found inside the ZIP." >&2
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          fi
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using project directory: $PROJECT_DIR"
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare signing key (from GitHub Secrets)
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEYPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KS_B64:-}" ] && [ -n "${KS_PASS:-}" ] && [ -n "${KS_ALIAS:-}" ]; then
+            echo "$KS_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/ylm.jks"
+            echo "YLM_KEYSTORE_FILE=$RUNNER_TEMP/ylm.jks" >> "$GITHUB_ENV"
+            echo "YLM_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "YLM_KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+            echo "YLM_KEY_PASSWORD=${KS_KEYPASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "Signing with the persistent key from Secrets."
+          else
+            echo "::warning::Secrets not set. APK will be signed with a random debug key and cannot update a previously installed copy."
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Show APK signature
+        if: always()
+        shell: bash
+        run: |
+          APK="$(find . -path '*outputs/apk/debug/*.apk' | head -n 1)"
+          [ -z "$APK" ] && exit 0
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256" || true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YahooLANMessenger-APK
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
